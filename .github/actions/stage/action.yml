@@ -1,0 +1,189 @@
+name: Helium build stage
+description: Runs one stage of Helium's own Linux build, carrying the build tree between jobs
+
+inputs:
+  mode:
+    description: prepare, compile or final
+    required: true
+
+outputs:
+  status:
+    description: "'running' if the build needs another stage, 'completed' once it is done"
+    value: ${{ steps.build.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download builder image
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: builder-image
+        path: /tmp
+
+    - name: Load builder image
+      shell: bash
+      run: |
+        docker load -i /tmp/chromium-builder.tar
+        rm /tmp/chromium-builder.tar
+
+    - name: Free disk space
+      shell: bash
+      run: |
+        bash helium-linux/.github/scripts/cleanup.sh
+        df -h /
+
+    - name: Download build tree
+      if: inputs.mode != 'prepare'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: build-tree
+        path: helium-linux/.github/cache/
+
+    - name: Unpack build tree
+      if: inputs.mode != 'prepare'
+      shell: bash
+      run: bash helium-linux/.github/scripts/import-cache.sh
+
+    # Static ccache inside helium-linux/.github/bin so it is mounted at
+    # /repo/.github/bin in the builder container without touching the submodule.
+    - name: Install ccache
+      shell: bash
+      run: |
+        mkdir -p helium-linux/.github/bin helium-linux/.github/ccache
+        curl -fsSL https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-musl-static.tar.xz \
+          -o /tmp/ccache.tar.xz
+        echo 'fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b  /tmp/ccache.tar.xz' | sha256sum -c -
+        tar -xf /tmp/ccache.tar.xz --strip-components=1 -C helium-linux/.github/bin --wildcards '*/ccache'
+        rm /tmp/ccache.tar.xz
+
+    - name: Restore ccache
+      if: inputs.mode != 'prepare'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: helium-linux/.github/ccache
+        key: ccache-${{ env.ARCH }}-${{ github.run_id }}
+        restore-keys: |
+          ccache-${{ env.ARCH }}-
+
+    # Differences from Helium's release build: no debug symbols, Clang header
+    # modules off so ccache can cache objects across builds (sccache skips both
+    # -fmodules and Chromium 159's -Xclang -falloc-token-mode), and stages stop
+    # after 4.5 h so packing the tree fits in the 6 h job limit.
+    - name: Adjust for free runners
+      shell: bash
+      run: |
+        sed -i 's/^symbol_level=1$/symbol_level=0/' helium-linux/helium-chromium/flags.gn
+        grep -qx 'symbol_level=0' helium-linux/helium-chromium/flags.gn
+        echo 'use_clang_modules=false' >> helium-linux/helium-chromium/flags.gn
+
+        python3 - <<'PY'
+        p = 'helium-linux/.github/scripts/build.sh'
+        s = open(p).read()
+
+        old_cache = (
+            'if [ "$_runner_environment" = "github-hosted" ]; then\n'
+            '    export SCCACHE_GHA_ENABLED=on\n'
+            '    export SCCACHE_GHA_VERSION="$_build_arch"\n'
+            'else  # depot\n'
+            '    export SCCACHE_WEBDAV_KEY_PREFIX="$_build_arch"\n'
+            'fi'
+        )
+        assert old_cache in s, 'sccache block not found in build.sh'
+
+        new_cache = (
+            'for v in $(compgen -e SCCACHE_ || true); do unset "$v"; done\n'
+            'export PATH="/repo/.github/bin:$PATH"\n'
+            'export CCACHE_DIR="/repo/.github/ccache"\n'
+            'export CCACHE_MAXSIZE="8G"\n'
+            'export CCACHE_COMPRESSION="true"\n'
+            'export CCACHE_COMPRESSIONLEVEL="6"\n'
+            'export CCACHE_BASEDIR="/repo/build/src"\n'
+            'export CCACHE_NOHASHDIR="true"\n'
+            'export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime"\n'
+            'export CCACHE_COMPILERCHECK="%compiler% --version"\n'
+            'if [ -f "${_src_dir}/${_pgo_profile}" ]; then\n'
+            '    export CCACHE_NAMESPACE="pgo-$(sha256sum "${_src_dir}/${_pgo_profile}" | cut -c1-16)"\n'
+            'fi'
+        )
+        s = s.replace(old_cache, new_cache, 1)
+
+        assert '_task_timeout=18000' in s, 'timeout not found in build.sh'
+        s = s.replace('_task_timeout=18000', '_task_timeout=16200', 1)
+
+        old_run = '    set +e\n    timeout'
+        assert old_run in s, 'timeout invocation not found in build.sh'
+        s = s.replace(old_run, '    ccache --zero-stats\n    set +e\n    timeout', 1)
+
+        old_end = '    rc=$?\n    set -e'
+        assert old_end in s, 'rc capture not found in build.sh'
+        s = s.replace(old_end, '    rc=$?\n    set -e\n    ccache --show-stats || true', 1)
+
+        open(p, 'w').write(s)
+        PY
+
+    # Helium's build applies every patch on its list, so ours go at the end.
+    - name: Add our patches
+      if: inputs.mode == 'prepare'
+      shell: bash
+      run: |
+        cd helium-linux/helium-chromium
+        mkdir patches/helium-loft
+        cp ../../patches/*.patch patches/helium-loft/
+        sed 's|^|helium-loft/|' ../../patches/series >> patches/series
+        cp -r ../../chromium .
+
+    - name: Build
+      id: build
+      shell: bash
+      env:
+        _prepare_only: ${{ inputs.mode == 'prepare' }}
+        _gha_final: ${{ inputs.mode == 'final' }}
+        _use_existing_image: "true"
+        _runner_environment: ${{ runner.environment }}
+      run: bash helium-linux/scripts/docker-build.sh
+
+    - name: Check ccache changes
+      if: always() && inputs.mode != 'prepare'
+      id: ccache-check
+      shell: bash
+      run: |
+        misses=0
+        if [ -x helium-linux/.github/bin/ccache ] && [ -d helium-linux/.github/ccache ]; then
+          misses="$(CCACHE_DIR="$PWD/helium-linux/.github/ccache" helium-linux/.github/bin/ccache --print-stats | awk '$1=="cache_miss"{print $2}')"
+        fi
+        echo "misses=${misses:-0}"
+        echo "changed=$([ "${misses:-0}" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        echo "stamp=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
+    - name: Save ccache
+      if: always() && inputs.mode != 'prepare' && steps.ccache-check.outputs.changed == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: helium-linux/.github/ccache
+        key: ccache-${{ env.ARCH }}-${{ github.run_id }}-${{ steps.ccache-check.outputs.stamp }}
+
+    - name: Clean up ccache
+      if: always()
+      shell: bash
+      run: rm -rf helium-linux/.github/ccache helium-linux/.github/bin
+
+    # The next stage only continues with this one's work if all file times are
+    # the same to the nanosecond, but tar normally cuts them to whole seconds.
+    - name: Pack build tree
+      shell: bash
+      env:
+        TAR_OPTIONS: --format=posix
+      run: |
+        df -h /
+        bash helium-linux/.github/scripts/export-cache.sh
+
+    - name: Upload build tree
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: build-tree
+        path: helium-linux/.github/cache/build-cache-${{ env.ARCH }}.tar.zst
+        if-no-files-found: error
+        overwrite: true
+        compression-level: 0
+        retention-days: 1

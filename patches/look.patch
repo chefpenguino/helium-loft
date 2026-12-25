@@ -1,0 +1,438 @@
+--- a/chrome/browser/ui/layout_constants.cc
++++ b/chrome/browser/ui/layout_constants.cc
+@@ -191,15 +191,13 @@
+       return 20;
+     case LayoutConstant::kMainBackgroundRegionCornerRadius:
+     case LayoutConstant::kToolbarCornerRadius:
+-    case LayoutConstant::kVerticalTabCornerRadius:
+       return 8;
++    case LayoutConstant::kVerticalTabCornerRadius:
++      return 10;
+     case LayoutConstant::kVerticalTabHeight:
+-      // Spacious density matches the height of horizontal tabs.
+-      return spacious ? GetLayoutConstant(LayoutConstant::kLocationBarHeight)
+-                      : 30;
++      return 34;
+     case LayoutConstant::kVerticalTabPinnedHeight:
+-      // Pinned tabs are square.
+-      return GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth);
++      return 41;
+     case LayoutConstant::kVerticalTabMinWidth:
+       return spacious ? 32 : 30;
+     case LayoutConstant::kVerticalTabStripHorizontalPadding:
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -33,10 +33,6 @@
+ 
+ namespace {
+ 
+-// The outline around the pins of the vertical tab strip.
+-constexpr int kBorderThickness = 1;
+-constexpr int kBorderPadding = 2;
+-
+ std::unique_ptr<PinnedTabContainerView::LayoutManager>
+ CreatePinnedTabContainerViewLayout(TabStripOrientation orientation) {
+   if (orientation == TabStripOrientation::kVertical) {
+@@ -84,16 +80,6 @@
+                      base::Unretained(this)));
+ 
+   if (orientation_ == TabStripOrientation::kVertical) {
+-    // The pins are outlined like the contents of the window. The outline
+-    // follows the corners of the pins inside it.
+-    const int corner_radius =
+-        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius) +
+-        kBorderPadding + kBorderThickness;
+-    SetBorder(views::CreatePaddedBorder(
+-        views::CreateRoundedRectBorder(kBorderThickness, corner_radius,
+-                                       kColorToolbarContentAreaSeparator),
+-        gfx::Insets(kBorderPadding)));
+-
+     auto* state_controller =
+         collection_node_->GetController()->GetStateController();
+     CHECK(state_controller);
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
+@@ -58,7 +58,7 @@
+   friend class PinnedTabContainerViewVerticalLayout;
+   friend class PinnedTabContainerViewHorizontalLayout;
+ 
+-  static constexpr int kTabPadding = 2;
++  static constexpr int kTabPadding = 6;
+   // The space between pins that are rows.
+   static constexpr int kRowPadding = 3;
+ 
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "chrome/browser/ui/views/tabs/common/vertical_tab_style_views.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
+ #include "chrome/browser/ui/views/tabs/tab/glow_hover_controller.h"
+ #include "components/tabs/public/tab_collection.h"
+@@ -119,17 +120,17 @@
+                               : TabCollectionNode::ChildViews();
+     auto* tab = children.empty() ? nullptr
+                                  : views::AsViewClass<TabView>(children[0]);
+-    const auto background_color =
+-        tab ? tab->GetBackgroundColor() : std::nullopt;
+-    if (background_color.has_value()) {
+-      cc::PaintFlags flags;
+-      flags.setAntiAlias(true);
+-      flags.setColor(background_color.value());
++    if (tab) {
++      // Both tabs are on the same tile.
+       const float corner_radius =
+           GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius) -
+           GetInsets().top() / 2.0;
+-      canvas->DrawRoundRect(GetContentsBounds(), corner_radius, flags);
+       const auto selection = tab->GetSelectionState();
++      const TabStyleViews* const style = tab->tab_styling();
++      static_cast<const VerticalTabStyleViews*>(style)->PaintCard(
++          canvas, GetContentsBounds(), selection,
++          /*has_custom_background=*/false,
++          style->delegate()->IsHoverAnimationActive());
+       if (selection != TabStyle::TabSelectionState::kInactive) {
+         gfx::ScopedCanvas scoped_canvas(canvas);
+         const auto path = SkPath::RRect(SkRRect::MakeRectXY(
+--- a/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
+@@ -67,6 +67,8 @@
+ constexpr int kAttentionIndicatorWidth = 8;
+ // The amount of padding between the label and any sync icon.
+ constexpr int kSyncIconLabelPadding = 2;
++// Lines up the name of a vertical group with the titles of tabs.
++constexpr int kFolderIconLabelPadding = 7;
+ 
+ #if BUILDFLAG(IS_MAC)
+ // Returns true if `text` renders with Apple Color Emoji on macOS.
+@@ -190,6 +192,8 @@
+     SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
+     SetElideBehavior(gfx::FADE_TAIL);
+     SetAutoColorReadabilityEnabled(false);
++    // See TabTitle.
++    SetSkipSubpixelRenderingOpacityCheck(true);
+   }
+ };
+ 
+@@ -262,21 +266,38 @@
+           /*adjust_height_for_width=*/false,
+           views::MinimumFlexSizeRule::kScaleToZero)
+           .WithOrder(2));
+-  // The collapse icon should be seen when not in focus mode.
+-  // Let the collapse icon grow to fill the remaining available space while
+-  // keeping the icon trailing aligned.
++  // The collapse icon should be seen when not in focus mode. It comes right
++  // after the name, and pushes the editor button to the other end.
+   if (collapse_icon_) {
++    group_header_label_->SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(
++            views::LayoutOrientation::kHorizontal,
++            views::MinimumFlexSizeRule::kScaleToMinimumSnapToZero,
++            views::MaximumFlexSizeRule::kPreferred,
++            /*adjust_height_for_width=*/false,
++            views::MinimumFlexSizeRule::kScaleToZero)
++            .WithOrder(2));
++    group_header_label_->SetFontList(
++        group_header_label_->font_list().DeriveWithWeight(
++            gfx::Font::Weight::MEDIUM));
++    ReorderChildView(collapse_icon_, *GetIndexOf(editor_bubble_button_));
+     collapse_icon_->SetHorizontalAlignment(
+-        views::ImageViewBase::Alignment::kTrailing);
++        views::ImageViewBase::Alignment::kLeading);
+     collapse_icon_->SetProperty(
+         views::kFlexBehaviorKey,
+         views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
+-                                 views::MaximumFlexSizeRule::kPreferred));
++                                 views::MaximumFlexSizeRule::kUnbounded)
++            .WithOrder(3));
+     collapse_icon_->SetVisible(!delegate_->ShouldUseFocusedHeaderStyle());
+   }
+ 
+-  sync_icon_->SetProperty(views::kMarginsKey,
+-                          gfx::Insets::TLBR(0, 0, 0, kSyncIconLabelPadding));
++  sync_icon_->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::TLBR(0, 0, 0,
++                        orientation_ == TabStripOrientation::kVertical
++                            ? kFolderIconLabelPadding
++                            : kSyncIconLabelPadding));
+   attention_indicator_->SetProperty(
+       views::kMarginsKey, gfx::Insets::TLBR(0, kSyncIconLabelPadding, 0, 0));
+ 
+@@ -758,6 +779,9 @@
+         frame_active ? kColorTabGroupEphemeralHeaderForegroundFrameActive
+                      : kColorTabGroupEphemeralHeaderForegroundFrameInactive);
+   }
++  if (orientation_ == TabStripOrientation::kVertical) {
++    return GetColorProvider()->GetColor(kColorTabForegroundActiveFrameActive);
++  }
+   return color_utils::GetColorWithMaxContrast(GetBackgroundColor());
+ }
+ 
+@@ -785,12 +809,20 @@
+ 
+   // Update save tab group related items, the sync icon and attention
+   // indicator.
+-  sync_icon_->SetVisible(is_shared_);
++  sync_icon_->SetVisible(is_shared_ ||
++                         orientation_ == TabStripOrientation::kVertical);
+   if (is_shared_) {
+     sync_icon_->SetImage(ui::ImageModel::FromVectorIcon(
+         features::IsRoundedIconsEnabled() ? kGroupCustomIcon
+                                           : kPeopleGroupOldIcon,
+         content_color, kIconSize));
++  } else if (orientation_ == TabStripOrientation::kVertical) {
++    // The folder is the only thing that has the color of the group.
++    sync_icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        tab_group_visual_data_.is_collapsed()
++            ? vector_icons::kFolderFlippableIcon
++            : vector_icons::kFolderOpenIcon,
++        GetBackgroundColor(), kIconSize));
+   }
+   if (tab_group_visual_data_.is_collapsed() && needs_attention_) {
+     attention_indicator_->SetVisible(true);
+@@ -814,13 +846,9 @@
+     collapse_icon_->SetVisible(!delegate_->ShouldUseFocusedHeaderStyle());
+     collapse_icon_->SetImage(ui::ImageModel::FromVectorIcon(
+         tab_group_visual_data_.is_collapsed()
+-            ? features::IsRoundedIconsEnabled()
+-                  ? kKeyboardArrowDownIcon
+-                  : kKeyboardArrowDownChromeRefreshOldIcon
+-        : features::IsRoundedIconsEnabled()
+-            ? vector_icons::kKeyboardArrowUpIcon
+-            : kKeyboardArrowUpChromeRefreshOldIcon,
+-        content_color, kIconSize));
++            ? vector_icons::kKeyboardArrowRightFlippableIcon
++            : vector_icons::kKeyboardArrowDownIcon,
++        SkColorSetA(content_color, SkColorGetA(content_color) / 2), kIconSize));
+   }
+ 
+   UpdateBackground();
+@@ -830,6 +858,9 @@
+   if (!GetColorProvider()) {
+     return;
+   }
++  if (orientation_ == TabStripOrientation::kVertical) {
++    return;
++  }
+   SetBackground(views::CreateRoundedRectBackground(
+       GetBackgroundColor(),
+       TabGroupStyle::GetHeaderCornerRadii(
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.cc
+@@ -738,6 +738,12 @@
+ }
+ 
+ bool TabGroupView::ShouldShowGroupLine() const {
++  // Next to the names of tabs, the indentation is enough.
++  if (orientation_ == TabStripOrientation::kVertical &&
++      GetTabStripCollapseState() ==
++          tabs::VerticalTabStripCollapseState::kExpanded) {
++    return false;
++  }
+   return !is_ephemeral_ && !is_collapsed_ && GetFocusProgress() < 1.0f;
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view.h
+@@ -40,7 +40,7 @@
+   METADATA_HEADER(TabGroupView, TabCollectionZOrderManager)
+ 
+  public:
+-  static constexpr int kTabLeadingPadding = 6;
++  static constexpr int kTabLeadingPadding = 16;
+   static constexpr int kFocusSwitchSlideOffset = 12;
+   static constexpr float kFocusSwitchHandoffProgress = 0.75f;
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
+@@ -19,11 +19,11 @@
+ #include "ui/views/view.h"
+ 
+ namespace {
+-constexpr int kTabVerticalPadding = 2;
++constexpr int kTabVerticalPadding = 3;
+ constexpr int kGroupLineWidth = 2;
+ constexpr int kGroupLineCollapsedLeadingPadding = 2;
+-constexpr int kGroupHeaderHeight = 26;
+-constexpr int kGroupHeaderVerticalMargin = 3;
++constexpr int kGroupHeaderHeight = 34;
++constexpr int kGroupHeaderVerticalMargin = 0;
+ constexpr int kFocusedHeadersGap = 2;
+ 
+ int GetGroupHeaderHeight() {
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -22,7 +22,7 @@
+ #include "ui/views/view_utils.h"
+ 
+ namespace {
+-constexpr int kTabVerticalPadding = 2;
++constexpr int kTabVerticalPadding = 3;
+ }  // namespace
+ 
+ UnpinnedTabContainerViewVerticalLayout::
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -4,12 +4,17 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/vertical_tab_style_views.h"
+ 
++#include <cmath>
+ #include <optional>
+ #include <string>
+ 
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/themes/theme_properties.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/loft_spaces.h"
++#include "chrome/browser/ui/tabs/loft_theme.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_outline.h"
+@@ -150,6 +155,9 @@
+     TabStyle::TabSelectionState selection_state,
+     bool hovered,
+     std::optional<int> fill_id) const {
++  PaintCard(canvas, delegate_->GetView()->GetLocalBounds(), selection_state,
++            fill_id.has_value(), hovered);
++
+   const SkPath fill_path =
+       GetPath(TabStyle::PathType::kHighlight, canvas->image_scale(), {});
+ 
+@@ -158,15 +166,6 @@
+ 
+   canvas->ClipPath(fill_path, true);
+ 
+-  if (ShouldPaintTabBackgroundColor(selection_state, fill_id.has_value(),
+-                                    hovered)) {
+-    cc::PaintFlags flags;
+-    flags.setAntiAlias(true);
+-    flags.setColor(GetCurrentTabBackgroundColor(selection_state));
+-    canvas->DrawRect(gfx::ScaleToEnclosingRect(
+-                         delegate_->GetView()->GetLocalBounds(), scale),
+-                     flags);
+-  }
+   PaintTabOutline(canvas, fill_path, scale, selection_state,
+                   delegate_->GetView()->GetColorProvider());
+ 
+@@ -187,6 +186,50 @@
+   }
+ }
+ 
++void VerticalTabStyleViews::PaintCard(
++    gfx::Canvas* canvas,
++    const gfx::Rect& bounds,
++    TabStyle::TabSelectionState selection_state,
++    bool has_custom_background,
++    bool hovered) const {
++  // In whole pixels, so that the edges are sharp.
++  const auto snap = [canvas](float size) {
++    return std::round(size * canvas->image_scale()) / canvas->image_scale();
++  };
++  gfx::RectF card(bounds);
++  card.Inset(gfx::InsetsF::TLBR(snap(1.0f), 0.0f, snap(loft::kCardShadowHeight),
++                                0.0f));
++
++  const loft::Backdrop* const backdrop = GetBackdrop();
++  const SkColor ink = delegate_->GetView()->GetColorProvider()->GetColor(
++      kColorTabForegroundActiveFrameActive);
++  const auto paint = [&](SkColor color, float light, float shadow) {
++    loft::PaintCard(canvas, card, GetCornerRadius() - 1.0f,
++                    {.color = color,
++                     .light = light,
++                     .shadow = shadow,
++                     .darkness = loft::GetDarkness(backdrop, ink)});
++  };
++
++  const bool is_active =
++      selection_state == TabStyle::TabSelectionState::kActive;
++  // Essentials are tiles, so they can be seen even when they aren't active.
++  if (delegate_->IsPinned() && !is_active) {
++    paint(backdrop ? backdrop->GetTileColor() : SkColorSetA(ink, 0x0F),
++          /*light=*/0.7f, /*shadow=*/0.0f);
++  }
++  if (ShouldPaintTabBackgroundColor(selection_state, has_custom_background,
++                                    hovered)) {
++    const float light =
++        is_active ? 1.0f
++        : selection_state == TabStyle::TabSelectionState::kSelected
++            ? 0.6f
++            : 0.2f * delegate_->GetHoverAnimationValue();
++    paint(GetCurrentTabBackgroundColor(selection_state), light,
++          is_active ? 1.0f : 0.0f);
++  }
++}
++
+ bool VerticalTabStyleViews::ShouldPaintTabBackgroundColor(
+     TabStyle::TabSelectionState selection_state,
+     bool has_custom_background,
+@@ -227,6 +270,14 @@
+         color, SK_ColorTRANSPARENT,
+         static_cast<float>(delegate_->GetHoverAnimationValue()));
+   }
++  if (const loft::Backdrop* const backdrop = GetBackdrop()) {
++    return backdrop->GetTabColor(
++        selection_state == TabStyle::TabSelectionState::kActive,
++        selection_state == TabStyle::TabSelectionState::kSelected,
++        delegate_->IsHoverAnimationActive()
++            ? delegate_->GetHoverAnimationValue()
++            : 0.0f);
++  }
+   const bool frame_glass = delegate_->IsGlassFrame();
+   return tab_style()->GetCurrentTabBackgroundColor(
+       selection_state, delegate_->IsHoverAnimationActive(),
+@@ -237,6 +288,12 @@
+       frame_glass, delegate_->GetView()->GetColorProvider());
+ }
+ 
++const loft::Backdrop* VerticalTabStyleViews::GetBackdrop() const {
++  const BrowserWindowInterface* const browser =
++      delegate_->GetBrowserWindowInterface();
++  return browser ? loft::GetBackdrop(browser->GetTabStripModel()) : nullptr;
++}
++
+ TabStyle::TabSelectionState VerticalTabStyleViews::GetSelectionState() const {
+   if (delegate_->IsActive()) {
+     return TabStyle::TabSelectionState::kActive;
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.h
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.h
+@@ -15,6 +15,10 @@
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/size.h"
+ 
++namespace loft {
++class Backdrop;
++}  // namespace loft
++
+ class VerticalTabStyleViews : public TabStyleViews {
+  public:
+   explicit VerticalTabStyleViews(
+@@ -42,6 +46,14 @@
+   GlowHoverController* GetHoverControllerForTesting() override;
+   TabStyle::SeparatorOpacities GetSeparatorOpacitiesForTesting() const override;
+ 
++  // Paints the background of the tab in `bounds`, which leaves room for its
++  // shadow.
++  void PaintCard(gfx::Canvas* canvas,
++                 const gfx::Rect& bounds,
++                 TabStyle::TabSelectionState selection_state,
++                 bool has_custom_background,
++                 bool hovered) const;
++
+  private:
+   SkScalar GetCornerRadius() const;
+   float GetCurrentActiveOpacity() const;
+@@ -59,6 +71,7 @@
+       bool hovered) const;
+   SkColor GetCurrentTabBackgroundColor(
+       TabStyle::TabSelectionState selection_state) const;
++  const loft::Backdrop* GetBackdrop() const;
+   TabStyle::TabSelectionState GetSelectionState() const;
+ 
+   std::unique_ptr<TabStyleViewDelegate> delegate_;

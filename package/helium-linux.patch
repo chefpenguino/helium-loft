@@ -1,0 +1,34 @@
+Gives Helium's packages the name of helium-loft, its launcher and its updates.
+
+--- a/package/helium-wrapper-appimage.sh
++++ b/package/helium-wrapper-appimage.sh
+@@ -83,3 +83,3 @@ if needs_apparmor_bootstrap && has_apparmor_prereqs; then
+ fi
+ 
+-"${HERE}"/opt/helium/helium "$@"
++LOFT_WRAPPER="$CHROME_WRAPPER" "${HERE}"/opt/helium/helium-wrapper "$@"
+--- a/package/helium.desktop
++++ b/package/helium.desktop
+@@ -1,5 +1,5 @@
+ [Desktop Entry]
+ Version=1.0
+-Name=Helium
++Name=Helium Loft
+ 
+ # For future reference, these translations are available in the Chromium
+--- a/scripts/package.sh
++++ b/scripts/package.sh
+@@ -8,5 +8,5 @@ _release_dir="$_build_dir/release"
+ _app_dir="$_release_dir/Helium.AppDir"
+ 
+-_app_name="helium"
++_app_name="helium-loft"
+ _version=$(python3 "$_root_dir/helium-chromium/utils/helium_version.py" \
+                    --tree "$_root_dir/helium-chromium" \
+@@ -25,5 +25,5 @@ fi
+ 
+ _release_name="$_app_name-$_version-$_arch"
+-_update_info="gh-releases-zsync|imputnet|helium-linux|latest|$_app_name-*-$_arch.AppImage.zsync"
++_update_info="gh-releases-zsync|chefpenguino|helium-loft|latest|$_app_name-*-$_arch.AppImage.zsync"
+ _tarball_name="${_release_name}_linux"
+ _tarball_dir="$_release_dir/$_tarball_name"

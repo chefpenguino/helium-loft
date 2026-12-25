@@ -1,0 +1,34 @@
+name: Compile stage
+
+on:
+  workflow_call:
+    inputs:
+      final:
+        description: Fail instead of asking for another stage
+        type: boolean
+        default: false
+    outputs:
+      status:
+        value: ${{ jobs.compile.outputs.status }}
+
+permissions:
+  contents: read
+
+env:
+  ARCH: x86_64
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.stage.outputs.status }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/stage
+        id: stage
+        with:
+          mode: ${{ inputs.final && 'final' || 'compile' }}

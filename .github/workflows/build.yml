@@ -1,0 +1,249 @@
+name: Build
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  ARCH: x86_64
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build builder image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: helium-linux/docker
+          file: helium-linux/docker/build.Dockerfile
+          tags: chromium-builder:trixie-slim
+          outputs: type=docker,dest=/tmp/chromium-builder.tar
+
+      - name: Upload builder image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: builder-image
+          path: /tmp/chromium-builder.tar
+          retention-days: 1
+
+      - uses: ./.github/actions/stage
+        with:
+          mode: prepare
+
+  compile_1:
+    needs: prepare
+    uses: ./.github/workflows/compile.yml
+
+  compile_2:
+    needs: compile_1
+    if: needs.compile_1.outputs.status == 'running'
+    uses: ./.github/workflows/compile.yml
+
+  compile_3:
+    needs: compile_2
+    if: needs.compile_2.outputs.status == 'running'
+    uses: ./.github/workflows/compile.yml
+
+  compile_4:
+    needs: compile_3
+    if: needs.compile_3.outputs.status == 'running'
+    uses: ./.github/workflows/compile.yml
+
+  compile_5:
+    needs: compile_4
+    if: needs.compile_4.outputs.status == 'running'
+    uses: ./.github/workflows/compile.yml
+
+  compile_6:
+    needs: compile_5
+    if: needs.compile_5.outputs.status == 'running'
+    uses: ./.github/workflows/compile.yml
+    with:
+      final: true
+
+  package:
+    needs: [compile_1, compile_2, compile_3, compile_4, compile_5, compile_6]
+    if: ${{ !cancelled() && !failure() && needs.compile_1.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Free disk space
+        run: bash helium-linux/.github/scripts/cleanup.sh
+
+      - name: Download build tree
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: build-tree
+          path: helium-linux/.github/cache/
+
+      - name: Unpack build tree
+        run: bash helium-linux/.github/scripts/import-cache.sh
+
+      - name: Package
+        run: |
+          git -C helium-linux apply ../package/helium-linux.patch
+          chromium="$(sed -n 's/^MAJOR=//p' helium-linux/build/src/chrome/VERSION)"
+          released="$(git -C helium-linux log -1 --format=%ct)"
+          sed -e "s/@CHROMIUM@/$chromium/" -e "s/@RELEASED@/$released/" package/launcher.sh \
+            > helium-linux/package/helium-wrapper.sh
+          bash helium-linux/package/docker-package.sh
+
+      - name: Upload packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser
+          path: |
+            helium-linux/build/release/helium-loft-*_linux.tar.xz
+            helium-linux/build/release/helium-loft-*.AppImage*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test:
+    needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: browser
+
+      - name: Render a page
+        run: |
+          mkdir app && tar xf helium-loft-*_linux.tar.xz -C app --strip-components=1
+          mv helium-loft-*.AppImage app.AppImage && chmod +x app.AppImage
+          # Ubuntu blocks the user namespaces Chromium's sandbox needs
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          for browser in app/helium-wrapper ./app.AppImage; do
+            "$browser" --version
+            timeout 120 "$browser" --headless=new --user-data-dir="$RUNNER_TEMP/profile" \
+              --dump-dom 'data:text/html,<p id=a></p><script>a.textContent=6*7</script>' | tee dom.html
+            grep -q '<p id="a">42</p>' dom.html
+          done
+
+      - name: Use Spaces
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy xvfb xdotool python3-websocket
+          xvfb-run -s '-screen 0 1280x800x24' /usr/bin/python3 scripts/test.py app/helium-wrapper
+
+  # Publishes a release, and puts the package for Arch Linux where pacman finds
+  # it: in another release, which is the repository.
+  publish:
+    needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: package
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Install tools
+        working-directory: /
+        run: pacman -Syu --noconfirm --needed git github-cli
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: browser
+          path: package
+
+      - name: Package and sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tarball=(helium-loft-*-x86_64_linux.tar.xz)
+          HELIUM_VERSION="${tarball#helium-loft-}"
+          export HELIUM_VERSION="${HELIUM_VERSION%-x86_64_linux.tar.xz}"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          export BUILD_NUMBER
+          echo "VERSION=$HELIUM_VERSION-$BUILD_NUMBER" >> "$GITHUB_ENV"
+
+          # makepkg refuses to run as root
+          useradd --create-home builder
+          chown -R builder .
+          HOME=/home/builder runuser -u builder -- bash -euo pipefail -c '
+            gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+            makepkg --nodeps --sign
+            repo-add --sign helium-loft.db.tar.gz helium-loft-*.pkg.tar.zst
+            for file in *_linux.tar.xz *.AppImage; do gpg --batch --detach-sign "$file"; done'
+
+      - name: Publish the release
+        run: |
+          gh release view "$VERSION" >/dev/null ||
+            gh release create "$VERSION" --target "$GITHUB_SHA" --title "Helium Loft $VERSION" \
+              --notes 'On Arch Linux, update your system. Everywhere else, download the AppImage.'
+          gh release upload "$VERSION" --clobber helium-loft-*_linux.tar.xz* helium-loft-*.AppImage*
+
+      - name: Publish the package
+        run: |
+          gh release view pacman >/dev/null ||
+            gh release create pacman --latest=false --title 'Package repository' \
+              --notes 'For pacman, see the README. The files here change with every update.'
+
+          # The package comes before the database that points to it
+          gh release upload pacman --clobber helium-loft-*.pkg.tar.zst helium-loft-*.pkg.tar.zst.sig
+          mkdir database
+          cp -L helium-loft.db helium-loft.db.sig database/
+          gh release upload pacman --clobber database/*
+
+          # Keep the previous one, somebody could be downloading it right now
+          gh release view pacman --json assets --jq '[.assets[] | select(.name | endswith(".zst"))]
+            | sort_by(.createdAt) | .[:-2][].name' | while read -r old; do
+            gh release delete-asset pacman "$old" --yes
+            gh release delete-asset pacman "$old.sig" --yes
+          done
+
+  report:
+    needs: [prepare, compile_1, compile_2, compile_3, compile_4, compile_5, compile_6, package, test, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open an issue
+        run: |
+          title='The build is broken'
+          body="It failed for ${GITHUB_SHA::7}, and nothing was published:
+          $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          issue="$(gh issue list --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

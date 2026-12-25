@@ -1,0 +1,42 @@
+# Packs the browser that CI built, see .github/workflows/build.yml. The paths are
+# those of helium-browser-bin, which it replaces, so everything that points there
+# keeps working: shortcuts, installed web apps and the choice of default browser.
+pkgname=helium-loft
+pkgver=${HELIUM_VERSION:?}
+pkgrel=${BUILD_NUMBER:?}
+pkgdesc='Helium with spaces, themes and a calmer sidebar (unofficial)'
+arch=(x86_64)
+url='https://github.com/chefpenguino/helium-loft'
+license=(GPL-3.0-only BSD-3-Clause CC-BY-4.0)
+depends=(alsa-lib dbus gtk3 hicolor-icon-theme libcups libnotify libpulse libva libxss nss
+    ttf-liberation udev xdg-utils)
+optdepends=('pipewire: screen sharing under Wayland'
+    'org.freedesktop.secrets: password storage'
+    'kdialog: file dialogs of Plasma')
+conflicts=(helium-browser-bin helium-browser-beta-bin)
+options=(!strip !debug)
+source=("helium-loft-$pkgver-x86_64_linux.tar.xz")
+sha256sums=(SKIP)
+
+package() {
+    install -d "$pkgdir"/{opt,usr/bin,usr/share/applications}
+    cp -r "helium-loft-$pkgver-x86_64_linux" "$pkgdir"/opt/helium-browser-bin
+    cd "$pkgdir"/opt/helium-browser-bin
+
+    ln -s /opt/helium-browser-bin/helium-wrapper "$pkgdir"/usr/bin/helium-browser
+    sed -E 's/^(Exec|Icon)=helium/&-browser/' helium.desktop >"$pkgdir"/usr/share/applications/helium.desktop
+    install -Dm644 product_logo_256.png "$pkgdir"/usr/share/icons/hicolor/256x256/apps/helium-browser.png
+    install -Dm644 /dev/stdin "$pkgdir"/usr/share/licenses/helium-loft/CREDITS <<'END'
+The icons of spaces are from Solar by 480 Design, with rounded coordinates:
+https://www.figma.com/community/file/1166831539721848736
+https://creativecommons.org/licenses/by/4.0/
+
+The names of the emoji are from Unicode: https://www.unicode.org/license.txt
+
+The way themes mix colors follows Ardia, Copyright 2026 Mantra Patel, under the
+Apache License 2.0: https://github.com/ardia-browser/ardia
+
+The source is at https://github.com/chefpenguino/helium-loft
+END
+    rm -f apparmor.cfg chromedriver helium.desktop
+}
