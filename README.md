@@ -102,8 +102,8 @@ curl -fsSL https://raw.githubusercontent.com/chefpenguino/helium-loft/main/insta
 
 The script checks that your installed Helium isn't on a newer Chromium major version than the
 latest helium-loft build, imports and locally signs the repository key, adds `[helium-loft]` to
-`/etc/pacman.conf`, and runs `pacman -Syu helium-loft`. Pacman asks before replacing
-`helium-browser-bin`. Restart the browser afterwards so the new binary takes over.
+`/etc/pacman.conf`, syncs only that repository, and runs `pacman -S helium-loft`. Pacman asks
+before replacing `helium-browser-bin`. Restart the browser afterwards so the new binary takes over.
 
 It is a drop-in replacement for `helium-browser-bin` and opens the same profile
 (`~/.config/net.imput.helium`), flags (`~/.config/helium-browser-flags.conf`), desktop entry, and

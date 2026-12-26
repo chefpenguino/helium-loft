@@ -8,6 +8,8 @@ set -euo pipefail
 
 repo=https://github.com/chefpenguino/helium-loft
 key=14BDAF2D0E7468E5B4A36C940BF07D7F4E96E99D
+cfg=
+trap 'rm -f "$cfg"' EXIT
 
 stop() {
     printf '%s\n' "$@" >&2
@@ -41,9 +43,20 @@ main() {
         printf '\n[helium-loft]\nServer = %s/releases/download/pacman\n' "$repo" |
         sudo tee -a /etc/pacman.conf >/dev/null
 
+    # Sync only [helium-loft] so we neither force a full system upgrade (-Syu)
+    # nor leave other repos' sync databases out of date (-Sy), and avoid an
+    # unresolvable conflict if another repo (e.g. CachyOS) has a pending
+    # upgrade for helium-browser-bin.
+    cfg="$(mktemp)"
+    awk '/^[[:space:]]*\[/{s=$0; gsub(/^[[:space:]]+|[[:space:]]+$/,"",s); keep=(s=="[options]" || s=="[helium-loft]")} keep' \
+        /etc/pacman.conf >"$cfg"
+    chmod 644 "$cfg"
+    sudo pacman --config "$cfg" -Sy
+    rm -f "$cfg"
+
     # Asks before it removes Helium. The keyboard isn't connected to this script
     # when it comes from curl.
-    sudo pacman -Syu helium-loft </dev/tty
+    sudo pacman -S helium-loft </dev/tty
 }
 
 main
