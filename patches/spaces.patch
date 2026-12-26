@@ -646,7 +646,383 @@
    base::OneShotTimer mouse_exit_timer_;
 --- a/chrome/browser/ui/views/helium/zen_mode_controller.cc
 +++ b/chrome/browser/ui/views/helium/zen_mode_controller.cc
-@@ -471,6 +471,13 @@
+@@ -4,7 +4,11 @@
+ 
+ #include "chrome/browser/ui/views/helium/zen_mode_controller.h"
+ 
++#include <algorithm>
++#include <cstdlib>
++
+ #include "base/i18n/rtl.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
+@@ -36,13 +40,25 @@
+ #endif
+ 
+ namespace {
+-constexpr int kRevealTriggerThickness = 6;
++constexpr int kRevealTriggerThickness = 8;
+ constexpr int kDragRevealTriggerThickness = 16;
+ constexpr int kChromeHoverLeeway = 8;
++constexpr int kEdgeExitBaseReach = 24;
++constexpr int kEdgeExitMaxReach = 96;
++constexpr size_t kMaxCursorTrailSamples = 8;
++constexpr base::TimeDelta kEdgeExitMotionWindow = base::Milliseconds(120);
+ constexpr base::TimeDelta kRevealAnimationDuration = base::Milliseconds(200);
+ constexpr base::TimeDelta kCursorExitGracePeriod = base::Milliseconds(3000);
++constexpr base::TimeDelta kOuterEdgeExitGracePeriod = base::Milliseconds(1000);
+ constexpr base::TimeDelta kHoverExitGracePeriod = base::Milliseconds(150);
+ 
++bool HasMouseButtonDown(const ui::Event& event) {
++  constexpr int kMouseButtons = ui::EF_LEFT_MOUSE_BUTTON |
++                                ui::EF_MIDDLE_MOUSE_BUTTON |
++                                ui::EF_RIGHT_MOUSE_BUTTON;
++  return (event.flags() & kMouseButtons) != 0;
++}
++
+ }  // namespace
+ 
+ ZenModeController::ZenModeController(BrowserView& view)
+@@ -96,6 +112,10 @@
+ }
+ 
+ void ZenModeController::RemovedFromWidget() {
++  weak_factory_.InvalidateWeakPtrs();
++  cursor_exit_timer_.Stop();
++  cursor_trail_.clear();
++  last_cursor_.reset();
+   event_monitor_.reset();
+   app_menu_control_observation_.Reset();
+   tab_dragging_subscription_ = {};
+@@ -111,12 +131,17 @@
+ void ZenModeController::OnFullscreenStateChanged() {
+ #if BUILDFLAG(IS_MAC)
+   reveal_paused_ = false;
++  cursor_trail_.clear();
+   last_cursor_.reset();
+ #endif
+   UpdateState();
+ }
+ 
+ void ZenModeController::OnWindowDeactivated() {
++  ++mouse_event_seq_;
++  cursor_exit_timer_.Stop();
++  cursor_trail_.clear();
++  last_cursor_.reset();
+   UpdateReveal(/*reveal_top=*/false, /*reveal_side=*/false);
+ }
+ 
+@@ -292,6 +317,10 @@
+   UpdateCollapseButtonVisibility();
+ 
+   if (!enabled_) {
++    ++mouse_event_seq_;
++    cursor_exit_timer_.Stop();
++    cursor_trail_.clear();
++    last_cursor_.reset();
+     if (auto* frame_view = view_->GetFrameView()) {
+       frame_view->SetCaptionButtonsOpacity(1.0f);
+     }
+@@ -319,12 +348,19 @@
+   if (!event_monitor_) {
+     event_monitor_ = views::EventMonitor::CreateWindowMonitor(
+         this, view_->GetWidget()->GetNativeWindow(),
+-        {ui::EventType::kMouseMoved, ui::EventType::kMouseExited});
++        {ui::EventType::kMouseMoved, ui::EventType::kMouseEntered,
++         ui::EventType::kMouseExited, ui::EventType::kMousePressed});
+   }
+ }
+ 
+ void ZenModeController::StartCollapseTimer(base::TimeDelta delay) {
+-  if (reveal_paused_ || cursor_exit_timer_.IsRunning()) {
++  if (reveal_paused_) {
++    return;
++  }
++
++  const base::TimeTicks target = base::TimeTicks::Now() + delay;
++  if (cursor_exit_timer_.IsRunning() &&
++      cursor_exit_timer_.desired_run_time() <= target) {
+     return;
+   }
+ 
+@@ -334,24 +370,182 @@
+                      /*reveal_top=*/false, /*reveal_side=*/false));
+ }
+ 
+-bool ZenModeController::IsLeavingSideGap(const gfx::Point& previous_point,
+-                                         const gfx::Point& point) const {
+-  if (!side_chrome_animation_.IsShowing() || IsSideChromePinned() ||
+-      !view_->vertical_tab_strip_region_view_ ||
+-      !view_->vertical_tab_strip_region_view_->parent()) {
++void ZenModeController::RecordCursorSample(const gfx::Point& point,
++                                           base::TimeTicks now) {
++  std::erase_if(cursor_trail_, [now](const CursorSample& sample) {
++    return now - sample.timestamp > kEdgeExitMotionWindow;
++  });
++  if (!cursor_trail_.empty() && cursor_trail_.back().point == point) {
++    cursor_trail_.back().timestamp = now;
++  } else {
++    if (cursor_trail_.size() >= kMaxCursorTrailSamples) {
++      cursor_trail_.erase(cursor_trail_.begin());
++    }
++    cursor_trail_.push_back({point, now});
++  }
++  last_cursor_ = point;
++}
++
++bool ZenModeController::DidExitAcrossSideEdge(const gfx::Point& point,
++                                              base::TimeTicks exit_time) const {
++  const int width = view_->width();
++  const int height = view_->height();
++  if (width <= 0 || height <= 0 || point.y() < kRevealTriggerThickness ||
++      point.y() >= height) {
+     return false;
+   }
+ 
+-  const gfx::Rect vts_bounds = views::View::ConvertRectToTarget(
+-      view_->vertical_tab_strip_region_view_->parent(), &view_.get(),
+-      view_->vertical_tab_strip_region_view_->GetMirroredBounds());
+-  if (IsSidebarOnRight()) {
+-    return previous_point.x() < vts_bounds.right() &&
+-           point.x() >= vts_bounds.right() && point.x() < view_->width();
++  const int dist_to_side = IsSidebarOnRight() ? (width - point.x()) : point.x();
++  if (dist_to_side < 0 || dist_to_side > kEdgeExitMaxReach) {
++    return false;
++  }
++
++  // Only treat as a side-edge crossing when the side edge is closer than the
++  // top or bottom edges.
++  const int dist_to_vert = std::min(point.y(), height - point.y());
++  if (dist_to_side > dist_to_vert) {
++    return false;
++  }
++
++  if (cursor_trail_.empty() ||
++      exit_time - cursor_trail_.back().timestamp > kEdgeExitMotionWindow) {
++    return false;
++  }
++
++  if (dist_to_side <= kRevealTriggerThickness) {
++    return true;
++  }
++
++  const gfx::Point& start = cursor_trail_.front().point;
++  const int dx = point.x() - start.x();
++  const int dy = point.y() - start.y();
++  const int toward_dx = IsSidebarOnRight() ? dx : -dx;
++  if (toward_dx <= 0 || toward_dx < std::abs(dy)) {
++    return false;
++  }
++
++  int max_toward_step = 0;
++  for (size_t i = 1; i < cursor_trail_.size(); ++i) {
++    const int step_dx =
++        cursor_trail_[i].point.x() - cursor_trail_[i - 1].point.x();
++    max_toward_step =
++        std::max(max_toward_step, IsSidebarOnRight() ? step_dx : -step_dx);
++  }
++  const int dynamic_reach = std::clamp(kEdgeExitBaseReach + max_toward_step * 2,
++                                       kEdgeExitBaseReach, kEdgeExitMaxReach);
++  return dist_to_side <= dynamic_reach;
++}
++
++bool ZenModeController::DidExitAcrossTopEdge(const gfx::Point& point,
++                                             base::TimeTicks exit_time) const {
++  const int width = view_->width();
++  const int height = view_->height();
++  if (width <= 0 || height <= 0 || point.x() < 0 || point.x() >= width) {
++    return false;
++  }
++
++  const int dist_to_top = point.y();
++  if (dist_to_top < 0 || dist_to_top > kEdgeExitMaxReach) {
++    return false;
++  }
++
++  const int dist_to_horiz = std::min(point.x(), width - point.x());
++  if (dist_to_top > dist_to_horiz) {
++    return false;
++  }
++
++  if (cursor_trail_.empty() ||
++      exit_time - cursor_trail_.back().timestamp > kEdgeExitMotionWindow) {
++    return false;
++  }
++
++  if (dist_to_top <= kRevealTriggerThickness) {
++    return true;
+   }
+ 
+-  return previous_point.x() >= vts_bounds.x() && point.x() >= 0 &&
+-         point.x() < vts_bounds.x();
++  const gfx::Point& start = cursor_trail_.front().point;
++  const int dx = point.x() - start.x();
++  const int toward_dy = start.y() - point.y();
++  if (toward_dy <= 0 || toward_dy < std::abs(dx)) {
++    return false;
++  }
++
++  int max_up_step = 0;
++  for (size_t i = 1; i < cursor_trail_.size(); ++i) {
++    const int step_dy =
++        cursor_trail_[i - 1].point.y() - cursor_trail_[i].point.y();
++    max_up_step = std::max(max_up_step, step_dy);
++  }
++  const int dynamic_reach = std::clamp(kEdgeExitBaseReach + max_up_step * 2,
++                                       kEdgeExitBaseReach, kEdgeExitMaxReach);
++  return dist_to_top <= dynamic_reach;
++}
++
++void ZenModeController::HandleWindowMouseExit(uint64_t exit_seq,
++                                              base::TimeTicks exit_time,
++                                              bool button_down) {
++  if (!enabled_ || reveal_paused_ || mouse_event_seq_ != exit_seq) {
++    return;
++  }
++
++  // On Wayland, `kMouseExited` carries the last in-window coordinate, while
++  // `IsWindowUnderCursor` flips false right after dispatch finishes. Ignore
++  // internal child-window exits when the window still has pointer focus.
++  gfx::Point cursor;
++  const bool under_cursor =
++      view_->GetWidget() && display::Screen::Get()->IsWindowUnderCursor(
++                                view_->GetWidget()->GetNativeWindow());
++  if (under_cursor && GetCursorLocationInBrowserView(&cursor) &&
++      view_->GetLocalBounds().Contains(cursor)) {
++    UpdateRevealFromCursor();
++    return;
++  }
++
++  HandleEdgeExit(exit_time, button_down);
++}
++
++void ZenModeController::HandleEdgeExit(base::TimeTicks exit_time,
++                                       bool button_down) {
++  const std::optional<gfx::Point> last_point = last_cursor_;
++  const bool side_showing = side_chrome_animation_.IsShowing();
++  const bool top_showing = top_chrome_animation_.IsShowing();
++  const bool can_reveal_on_exit = view_->IsActive() && !button_down;
++
++  const bool exited_side =
++      last_point && DidExitAcrossSideEdge(*last_point, exit_time);
++  const bool exited_top = last_point && !exited_side &&
++                          DidExitAcrossTopEdge(*last_point, exit_time);
++
++  const bool was_in_side =
++      side_showing && last_point && IsPointInSideChromeBounds(*last_point);
++  const bool was_in_top =
++      top_showing && last_point && IsPointInTopChromeBounds(*last_point);
++
++  cursor_trail_.clear();
++  last_cursor_.reset();
++
++  if (exited_side && view_->ShouldDrawVerticalTabStrip() &&
++      !IsSideChromePinned() && !top_showing && can_reveal_on_exit) {
++    cursor_exit_timer_.Stop();
++    UpdateReveal(/*reveal_top=*/false, /*reveal_side=*/true);
++    StartCollapseTimer(kOuterEdgeExitGracePeriod);
++    return;
++  }
++
++  if (exited_top && !IsTopChromePinned() && !side_showing &&
++      can_reveal_on_exit) {
++    cursor_exit_timer_.Stop();
++    UpdateReveal(/*reveal_top=*/true, /*reveal_side=*/false);
++    StartCollapseTimer(kOuterEdgeExitGracePeriod);
++    return;
++  }
++
++  if (was_in_side || was_in_top || (side_showing && exited_side) ||
++      (top_showing && exited_top)) {
++    StartCollapseTimer(kOuterEdgeExitGracePeriod);
++  } else {
++    StartCollapseTimer(kHoverExitGracePeriod);
++  }
+ }
+ 
+ void ZenModeController::UpdateRevealFromCursor() {
+@@ -360,15 +554,16 @@
+   }
+ 
+   gfx::Point cursor;
+-  // When the cursor leaves the window, start a timer before collapsing.
+-  // Brief cursor excursions outside the window shouldn't collapse
+-  // the chrome.
++  const bool under_cursor =
++      view_->GetWidget() && display::Screen::Get()->IsWindowUnderCursor(
++                                view_->GetWidget()->GetNativeWindow());
+   gfx::Rect hover_bounds = view_->GetLocalBounds();
+   hover_bounds.Outset(gfx::Outsets::VH(0, kRevealTriggerThickness));
+-  if (!GetCursorLocationInBrowserView(&cursor) ||
++  if (!under_cursor || !GetCursorLocationInBrowserView(&cursor) ||
+       !hover_bounds.Contains(cursor)) {
++    cursor_trail_.clear();
+     last_cursor_.reset();
+-    StartCollapseTimer(kCursorExitGracePeriod);
++    StartCollapseTimer(kOuterEdgeExitGracePeriod);
+     return;
+   }
+ 
+@@ -376,26 +571,32 @@
+ }
+ 
+ void ZenModeController::UpdateRevealForPoint(const gfx::Point& point,
+-                                             int trigger_thickness) {
++                                             int trigger_thickness,
++                                             bool allow_new_reveal) {
+   if (!enabled_) {
+     return;
+   }
+ 
+-  const std::optional<gfx::Point> previous_cursor = last_cursor_;
+   last_cursor_ = point;
+ 
+-  const bool in_top_trigger = IsPointInTopTrigger(point, trigger_thickness);
++  const bool top_visible = IsTopChromePinned() ||
++                           top_chrome_animation_.IsShowing() ||
++                           top_chrome_animation_.GetCurrentValue() > 0.0f;
++  const bool side_visible = IsSideChromePinned() ||
++                            side_chrome_animation_.IsShowing() ||
++                            side_chrome_animation_.GetCurrentValue() > 0.0f;
++
++  const bool in_top_trigger = (allow_new_reveal || top_visible) &&
++                              IsPointInTopTrigger(point, trigger_thickness);
+   const bool in_top_chrome = IsPointInTopChromeBounds(point);
+   const bool reveal_top = in_top_trigger || in_top_chrome;
+ 
+   // Top bar takes precedence: don't reveal side chrome when the cursor
+   // is in the top trigger zone or over the revealed top chrome.
+-  const bool in_side_trigger = IsPointInSideTrigger(point, trigger_thickness);
++  const bool in_side_trigger = (allow_new_reveal || side_visible) &&
++                               IsPointInSideTrigger(point, trigger_thickness);
+   const bool in_side_chrome = IsPointInSideChromeBounds(point);
+-  const bool moving_out_through_side_gap =
+-      previous_cursor && IsLeavingSideGap(*previous_cursor, point);
+-  const bool reveal_side = !reveal_top && !moving_out_through_side_gap &&
+-                           (in_side_trigger || in_side_chrome);
++  const bool reveal_side = !reveal_top && (in_side_trigger || in_side_chrome);
+ 
+   // Defer the collapse briefly so quick excursions don't cause the
+   // chrome to snap closed.
+@@ -428,6 +629,7 @@
+     return;
+   }
+ 
++  cursor_trail_.clear();
+   last_cursor_.reset();
+   StartCollapseTimer(kCursorExitGracePeriod);
+ }
+@@ -437,6 +639,7 @@
+     return;
+   }
+ 
++  cursor_trail_.clear();
+   last_cursor_.reset();
+   StartCollapseTimer(kCursorExitGracePeriod);
+ }
+@@ -471,6 +674,13 @@
      reveal_side = true;
    }
  
@@ -660,6 +1036,171 @@
    // Pinned top chrome stays visible regardless of cursor position.
    if (IsTopChromePinned()) {
      reveal_top = true;
+@@ -678,7 +888,9 @@
+ 
+ bool ZenModeController::IsPointInTopChromeBounds(
+     const gfx::Point& point) const {
+-  if (!view_->top_container() || !view_->top_container()->parent()) {
++  if (!view_->top_container() || !view_->top_container()->parent() ||
++      (!IsTopChromePinned() && !top_chrome_animation_.IsShowing() &&
++       top_chrome_animation_.GetCurrentValue() == 0.0f)) {
+     return false;
+   }
+ 
+@@ -698,7 +910,9 @@
+ bool ZenModeController::IsPointInSideChromeBounds(
+     const gfx::Point& point) const {
+   if (!view_->vertical_tab_strip_region_view_ ||
+-      !view_->vertical_tab_strip_region_view_->parent()) {
++      !view_->vertical_tab_strip_region_view_->parent() ||
++      (!IsSideChromePinned() && !side_chrome_animation_.IsShowing() &&
++       side_chrome_animation_.GetCurrentValue() == 0.0f)) {
+     return false;
+   }
+ 
+@@ -718,27 +932,68 @@
+   views::View::ConvertPointFromScreen(&view_.get(), cursor_location);
+   return true;
+ }
++
+ void ZenModeController::OnEvent(const ui::Event& event) {
+   if (!enabled_ || !event.IsMouseEvent()) {
+     return;
+   }
+ 
+-  // Mouse exit events can also come from internal view transitions. Only use
+-  // the longer window-exit grace period after confirming the cursor left the
+-  // BrowserView bounds.
++  const bool button_down = HasMouseButtonDown(event);
++
+   if (event.type() == ui::EventType::kMouseExited) {
++    const uint64_t exit_seq = ++mouse_event_seq_;
++    const base::TimeTicks exit_time = base::TimeTicks::Now();
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&ZenModeController::HandleWindowMouseExit,
++                                  weak_factory_.GetWeakPtr(), exit_seq,
++                                  exit_time, button_down));
++    return;
++  }
++
++  ++mouse_event_seq_;
++
++  if (event.type() == ui::EventType::kMousePressed) {
++    cursor_trail_.clear();
+     gfx::Point cursor;
+-    if (GetCursorLocationInBrowserView(&cursor) &&
+-        view_->GetLocalBounds().Contains(cursor)) {
+-      UpdateRevealFromCursor();
++    if (!GetCursorLocationInBrowserView(&cursor) ||
++        !view_->GetLocalBounds().Contains(cursor)) {
+       return;
+     }
+-    last_cursor_.reset();
+-    StartCollapseTimer(kCursorExitGracePeriod);
++    last_cursor_ = cursor;
++    const bool over_top = IsPointInTopChromeBounds(cursor) ||
++                          IsPointInTopTrigger(cursor, kRevealTriggerThickness);
++    const bool over_side =
++        !over_top && (IsPointInSideChromeBounds(cursor) ||
++                      IsPointInSideTrigger(cursor, kRevealTriggerThickness));
++    const bool dismiss_side = !IsSideChromePinned() &&
++                              side_chrome_animation_.IsShowing() && !over_side;
++    const bool dismiss_top =
++        !IsTopChromePinned() && top_chrome_animation_.IsShowing() && !over_top;
++    if (dismiss_side || dismiss_top) {
++      cursor_exit_timer_.Stop();
++      UpdateReveal(top_chrome_animation_.IsShowing() && !dismiss_top,
++                   side_chrome_animation_.IsShowing() && !dismiss_side);
++    }
++    return;
++  }
++
++  gfx::Point cursor;
++  if (!GetCursorLocationInBrowserView(&cursor)) {
++    return;
++  }
++  gfx::Rect hover_bounds = view_->GetLocalBounds();
++  hover_bounds.Outset(gfx::Outsets::VH(0, kRevealTriggerThickness));
++  if (!hover_bounds.Contains(cursor)) {
++    HandleEdgeExit(base::TimeTicks::Now(), button_down);
+     return;
+   }
+ 
+-  UpdateRevealFromCursor();
++  RecordCursorSample(cursor, base::TimeTicks::Now());
++  const bool tab_dragging =
++      view_->browser_widget() &&
++      view_->browser_widget()->tab_drag_kind() != TabDragKind::kNone;
++  UpdateRevealForPoint(cursor, kRevealTriggerThickness,
++                       /*allow_new_reveal=*/!button_down || tab_dragging);
+ }
+ 
+ void ZenModeController::AnimationProgressed(const gfx::Animation* animation) {
+--- a/chrome/browser/ui/views/helium/zen_mode_controller.h
++++ b/chrome/browser/ui/views/helium/zen_mode_controller.h
+@@ -5,12 +5,16 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_ZEN_MODE_CONTROLLER_H_
+ #define CHROME_BROWSER_UI_VIEWS_HELIUM_ZEN_MODE_CONTROLLER_H_
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/views/frame/app_menu_button_observer.h"
+ #include "chrome/browser/ui/views/helium/zen_mode_state.h"
+@@ -89,9 +93,18 @@
+   void UpdateTopChromeLayout();
+   void UpdateEventMonitor(bool enabled);
+   void StartCollapseTimer(base::TimeDelta delay);
+-  bool IsLeavingSideGap(const gfx::Point& previous_point,
+-                        const gfx::Point& point) const;
+-  void UpdateRevealForPoint(const gfx::Point& point, int trigger_thickness);
++  void RecordCursorSample(const gfx::Point& point, base::TimeTicks now);
++  void HandleWindowMouseExit(uint64_t exit_seq,
++                             base::TimeTicks exit_time,
++                             bool button_down);
++  void HandleEdgeExit(base::TimeTicks exit_time, bool button_down);
++  bool DidExitAcrossSideEdge(const gfx::Point& point,
++                             base::TimeTicks exit_time) const;
++  bool DidExitAcrossTopEdge(const gfx::Point& point,
++                            base::TimeTicks exit_time) const;
++  void UpdateRevealForPoint(const gfx::Point& point,
++                            int trigger_thickness,
++                            bool allow_new_reveal = true);
+   void UpdateReveal(bool reveal_top, bool reveal_side);
+   bool IsPointInTopTrigger(const gfx::Point& point, int thickness) const;
+   bool IsPointInSideTrigger(const gfx::Point& point, int thickness) const;
+@@ -101,6 +114,11 @@
+   bool HasOpenBubbleFromTopContainer() const;
+   bool GetCursorLocationInBrowserView(gfx::Point* cursor_location) const;
+ 
++  struct CursorSample {
++    gfx::Point point;
++    base::TimeTicks timestamp;
++  };
++
+   const raw_ref<BrowserView> view_;
+   PrefChangeRegistrar registrar_;
+   base::ScopedObservation<AppMenuControl, AppMenuButtonObserver>
+@@ -113,8 +131,11 @@
+   gfx::SlideAnimation side_chrome_animation_;
+   base::OneShotTimer cursor_exit_timer_;
+   std::optional<gfx::Point> last_cursor_;
++  std::vector<CursorSample> cursor_trail_;
++  uint64_t mouse_event_seq_ = 0;
+   bool enabled_ = false;
+   bool reveal_paused_ = false;
++  base::WeakPtrFactory<ZenModeController> weak_factory_{this};
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_ZEN_MODE_CONTROLLER_H_
 --- a/chrome/browser/ui/views/tabs/common/BUILD.gn
 +++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
 @@ -8,6 +8,7 @@
