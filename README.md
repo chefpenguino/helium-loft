@@ -92,7 +92,7 @@ Swiping, resizing, menus, and popovers work the same on either side.
 
 ## Install
 
-Linux `x86_64` only. The first build isn't out yet.
+Linux `x86_64` only.
 
 ### Arch Linux and derivatives
 
