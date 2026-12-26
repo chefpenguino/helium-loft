@@ -20,6 +20,38 @@
      case LayoutConstant::kVerticalTabMinWidth:
        return spacious ? 32 : 30;
      case LayoutConstant::kVerticalTabStripHorizontalPadding:
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1224,7 +1224,7 @@
+     // The floating VTS offset only accounts for toolbar height, but the
+     // top container may be taller (e.g. bookmarks bar, zen border strip).
+     // Ensure the floating VTS starts below the full top container.
+-    if (zen.floating_vertical_tab_strip && zen.TopChromeVisible() &&
++    if (zen.floating_vertical_tab_strip &&
+         top_container_layout.bounds.height() > 0) {
+       auto it = layout.children.find(views().vertical_tab_strip_region_view);
+       if (it != layout.children.end()) {
+@@ -1754,7 +1754,8 @@
+     float top_chrome_ratio) const {
+ #if BUILDFLAG(IS_LINUX)
+   constexpr int kZenModeTopBorderHeight = 4;
+-  if (top_chrome_ratio >= 1.0f || views().browser_view->bounds().y() > 0) {
++  if (top_chrome_ratio >= 1.0f || views().browser_view->bounds().y() > 0 ||
++      views().multi_contents_view->ShouldUseRoundedFrame()) {
+     return;
+   }
+   if (top_container_layout.bounds.height() < kZenModeTopBorderHeight) {
+--- a/chrome/browser/ui/views/helium/frame_corner_radius.cc
++++ b/chrome/browser/ui/views/helium/frame_corner_radius.cc
+@@ -13,7 +13,7 @@
+ 
+ #if !BUILDFLAG(IS_MAC)
+ int GetSystemWindowRadius() {
+-  return 8;
++  return 12;
+ }
+ #endif
+ 
 --- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
 @@ -33,10 +33,6 @@
