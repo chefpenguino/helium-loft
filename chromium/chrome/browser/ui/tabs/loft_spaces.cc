@@ -328,8 +328,9 @@ void SpaceList::SavePin(tabs::TabInterface* tab) {
     for (tabs::TabInterface* copy : *model) {
       const auto* const other =
           helium_pins::HeliumPinsTabController::From(copy);
-      if (other && other->pin_id() == pin->pin_id()) {
+      if (copy != tab && other && other->pin_id() == pin->pin_id()) {
         SetSpaceOf(copy, id);
+        observers_.Notify(&Observer::OnPinChanged, copy);
       }
     }
   }
@@ -448,18 +449,19 @@ void WindowSpaces::SwitchTo(const std::string& id) {
 
 void WindowSpaces::MoveTabs(const std::vector<tabs::TabInterface*>& tabs,
                             const std::string& id) {
-  if (!list_->Find(id)) {
+  if (tabs.empty() || !list_->Find(id)) {
     return;
   }
 
-  // Go to another tab first if the active one is leaving.
+  for (tabs::TabInterface* tab : tabs) {
+    list_->SetSpaceOf(tab, id);
+  }
+  // This takes a picture of the old page, which slides away. So it comes before
+  // anything that changes that page.
   if (std::ranges::contains(tabs, model_->GetActiveTab())) {
-    const int index = FindTabToShow(active_, tabs);
-    if (index == TabStripModel::kNoTab) {
-      OpenNewTab(model_);
-    } else {
-      model_->ActivateTabAt(index);
-    }
+    SyncToActiveTab();
+  } else {
+    model_->ActivateTabAt(model_->GetIndexOfTab(tabs.front()));
   }
 
   // A group is in one space, so tabs that move without the rest of their group
@@ -481,11 +483,6 @@ void WindowSpaces::MoveTabs(const std::vector<tabs::TabInterface*>& tabs,
   if (!ungrouped.empty()) {
     model_->RemoveFromGroup(ungrouped);
   }
-
-  for (tabs::TabInterface* tab : tabs) {
-    list_->SetSpaceOf(tab, id);
-  }
-  list_->NotifyChanged();
 }
 
 void WindowSpaces::MoveGroup(const tab_groups::TabGroupId& group,

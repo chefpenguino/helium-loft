@@ -236,7 +236,7 @@
 +  move_to_space_submenu_ = loft::MoveToSpaceMenu::Create(tab_strip_, tabs);
 +  if (move_to_space_submenu_) {
 +    // The command only decides whether the submenu is enabled.
-+    AddSubMenu(TabStripModel::CommandMoveToExistingWindow, u"Move to space",
++    AddSubMenu(TabStripModel::CommandMoveToExistingWindow, u"Move to workspace",
 +               move_to_space_submenu_.get());
 +  }
 +

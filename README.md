@@ -88,7 +88,7 @@ Swiping, resizing, menus, and popovers work the same on either side.
 | Sleep or unpin a pinned tab | Click `−`, then `×` |
 | Return a pinned tab to its saved URL | Click its icon when `/` appears beside it |
 | Close unpinned tabs in the space | Point at the sidebar, then click Clear |
-| Move a tab to another space | Right-click → Move to space |
+| Move tabs to another space | Right-click → Move to workspace |
 
 ## Install
 

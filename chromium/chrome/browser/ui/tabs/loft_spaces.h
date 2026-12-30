@@ -204,7 +204,7 @@ class WindowSpaces : public TabStripModelObserver, public SpaceList::Observer {
   // has none.
   void SwitchTo(const std::string& id);
 
-  // Moves tabs to another space, while the window stays in the current one.
+  // Moves tabs to another space, and goes there with them.
   void MoveTabs(const std::vector<tabs::TabInterface*>& tabs,
                 const std::string& id);
 
